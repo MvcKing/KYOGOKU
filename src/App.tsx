@@ -327,13 +327,14 @@ function App() {
   }, [])
 
   const loadRemoteData = useCallback(async () => {
-    if (!supabase) return
+    const client = supabase
+    if (!client) return
     setDataLoading(true)
     try {
       const [staffRes, sessionsRes, reportsRes] = await Promise.all([
-        supabase.from('staff_members').select('*').order('full_name'),
-        supabase.from('livestream_sessions').select('*').order('session_date', { ascending: true }).order('start_time', { ascending: true }),
-        supabase.from('livestream_reports').select('*'),
+        client.from('staff_members').select('*').order('full_name'),
+        client.from('livestream_sessions').select('*').order('session_date', { ascending: true }).order('start_time', { ascending: true }),
+        client.from('livestream_reports').select('*'),
       ])
       if (staffRes.error) throw staffRes.error
       if (sessionsRes.error) throw sessionsRes.error
@@ -345,12 +346,13 @@ function App() {
   }, [notify])
 
   useEffect(() => {
-    if (!supabase) return
+    const client = supabase
+    if (!client) return
     let alive = true
     const resolveUser = async (user: { id: string; email?: string } | null) => {
       if (!alive) return
       if (!user) { setProfile(null); setData(EMPTY_DATA); setAuthChecked(true); return }
-      const { data: p, error } = await supabase.from('profiles').select('*').eq('user_id', user.id).maybeSingle()
+      const { data: p, error } = await client.from('profiles').select('*').eq('user_id', user.id).maybeSingle()
       if (!alive) return
       if (error || !p || !p.is_active) {
         setProfile(p ? { ...p, is_active: false } : { user_id: user.id, email: user.email || '', role: 'viewer', is_active: false })
@@ -361,8 +363,8 @@ function App() {
       setAuthChecked(true)
       await loadRemoteData()
     }
-    supabase.auth.getSession().then(({ data: sessionData }) => resolveUser(sessionData.session?.user ? { id: sessionData.session.user.id, email: sessionData.session.user.email } : null))
-    const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
+    client.auth.getSession().then(({ data: sessionData }) => resolveUser(sessionData.session?.user ? { id: sessionData.session.user.id, email: sessionData.session.user.email } : null))
+    const { data: listener } = client.auth.onAuthStateChange((_event, session) => {
       // Defer Supabase queries until the auth callback has returned.
       window.setTimeout(() => resolveUser(session?.user ? { id: session.user.id, email: session.user.email } : null), 0)
     })
@@ -370,13 +372,14 @@ function App() {
   }, [loadRemoteData])
 
   useEffect(() => {
-    if (!supabase || !profile?.is_active) return
-    const channel = supabase.channel('kg-live-schedule-sync')
+    const client = supabase
+    if (!client || !profile?.is_active) return
+    const channel = client.channel('kg-live-schedule-sync')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'staff_members' }, () => { void loadRemoteData() })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'livestream_sessions' }, () => { void loadRemoteData() })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'livestream_reports' }, () => { void loadRemoteData() })
       .subscribe()
-    return () => { void supabase.removeChannel(channel) }
+    return () => { void client.removeChannel(channel) }
   }, [profile?.is_active, loadRemoteData])
 
   useEffect(() => {
@@ -386,15 +389,17 @@ function App() {
   }, [data, demoMode])
 
   const login = async (email: string, password: string) => {
-    if (!supabase) return
+    const client = supabase
+    if (!client) return
     setLoginBusy(true); setLoginError('')
-    const { error } = await supabase.auth.signInWithPassword({ email, password })
+    const { error } = await client.auth.signInWithPassword({ email, password })
     if (error) setLoginError(error.message)
     setLoginBusy(false)
   }
 
   const signOut = async () => {
-    if (supabase) await supabase.auth.signOut()
+    const client = supabase
+    if (client) await client.auth.signOut()
     setProfile(null); setData(EMPTY_DATA)
   }
 
