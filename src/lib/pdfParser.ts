@@ -73,8 +73,10 @@ function extractFields(rawText: string, parseSource: 'text' | 'ocr'): ParsedRepo
   const text = rawText.replace(/\u00a0/g, ' ').replace(/\r/g, '\n').replace(/[\t ]+/g, ' ')
   const kpiText = text.split(/銷售趨勢|流量趨勢/)[0] || text
   const sales = afterLabel(kpiText, ['銷售額', '銷售額($)', '銷售額（$）', '銷售總額'], numericPattern)
-  const durationMatch = text.match(/(?:直播時長|直播時間|觀看時長|開播時長)\s*[:：]?\s*([\dOIl|]{1,3}\s*[:：]\s*[\dOIl|]{1,2}\s*[:：]\s*[\dOIl|]{1,2})/i)
-  const actualDuration = durationMatch?.[1] || afterLabel(text, ['直播時長', '直播時間', '觀看時長', '開播時長'], /\d{1,3}:\d{2}:\d{2}/g)
+  // Avoid matching「直播時間」inside「直播開始時間」; that value is a clock, not duration.
+  const durationMatch = text.match(/(?:^|[^開始])直播時長\s*[:：]?\s*([\dOIl|]{1,3}\s*[:：]\s*[\dOIl|]{1,2}\s*[:：]\s*[\dOIl|]{1,2})/i)
+  const durationFallback = text.match(/(?:觀看時長|開播時長)\s*[:：]?\s*([\dOIl|]{1,3}\s*[:：]\s*[\dOIl|]{1,2}\s*[:：]\s*[\dOIl|]{1,2})/i)
+  const actualDuration = durationMatch?.[1] || durationFallback?.[1] || null
   const avgWatch = afterLabel(kpiText, ['平均觀看時長', '平均觀看時間'], /\d{1,2}:\d{2}(?::\d{2})?/g)
   const { reportDate, actualStartAt } = parseDateTime(text)
   const metric = (labels: string[]) => toNumber(afterLabel(kpiText, labels, numericPattern))
@@ -141,12 +143,10 @@ function firstMoneyValue(text: string): number | null {
 
 function firstDurationValue(text: string): number | null {
   const matches = [...text.matchAll(/([0-9OIl|]{1,3})\s*[:：]\s*([0-9OIl|]{1,2})\s*[:：]\s*([0-9OIl|]{1,2})/g)]
-  for (const match of matches) {
-    const parsed = parseDuration(`${match[1]}:${match[2]}:${match[3]}`)
-    // Shopee live reports are not expected to exceed 72 hours per session.
-    if (parsed !== null && parsed > 0 && parsed <= 72 * 3600) return parsed
-  }
-  return null
+  const valid = matches.map((match) => parseDuration(`${match[1]}:${match[2]}:${match[3]}`))
+    .filter((value): value is number => value !== null && value > 0 && value <= 24 * 3600)
+  // Shopee's right panel places the start clock above live duration; use the last valid clock.
+  return valid.at(-1) ?? null
 }
 
 export async function parseShopeePdf(

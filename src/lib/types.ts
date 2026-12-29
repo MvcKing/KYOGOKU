@@ -34,6 +34,10 @@ export interface LiveReport {
   actual_start_at?: string | null
   actual_duration_seconds: number
   sales_amount: number
+  reported_sales_amount?: number | null
+  live_coins_cost?: number | null
+  lucky_wheel_cost?: number | null
+  sales_adjustment_note?: string | null
   viewers?: number | null
   watch_count?: number | null
   avg_watch_seconds?: number | null
