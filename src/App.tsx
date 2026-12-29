@@ -4,7 +4,7 @@ import {
   ArrowDownToLine, ArrowLeft, ArrowRight, BarChart3, CalendarDays,
   Check, CheckCircle2, ChevronDown, Clock3, CloudUpload, FileText, Filter,
   LayoutDashboard, LogOut, Menu, Pencil, Plus, RefreshCw, Search, Settings2,
-  ShieldCheck, Sparkles, Trash2, Users, Wallet, Database, Coins, CircleDollarSign, Save, TrendingUp, HardDrive,
+  ShieldCheck, Sparkles, Trash2, Users, Wallet,
   X, AlertTriangle, CalendarClock, CircleHelp,
 } from 'lucide-react'
 import { isSupabaseConfigured, supabase } from './lib/supabase'
@@ -21,6 +21,19 @@ import {
 const COLORS = ['#6d7df5', '#16a68a', '#e39c38', '#d86d91', '#6c9be8', '#9a72d5']
 const EMPTY_DATA: AppData = { staff: [], sessions: [], reports: [] }
 const DEMO_KEY = 'kg-live-demo-data-v1'
+
+// PostgreSQL 的 text/json 字串不能包含 NUL（\u0000）。
+// 遞迴清理所有準備寫入 Supabase 的字串，避免 PDF 文字層污染任一欄位。
+function sanitizeDatabaseValue<T>(value: T): T {
+  if (typeof value === 'string') return value.replace(/\u0000/g, '') as T
+  if (Array.isArray(value)) return value.map((item) => sanitizeDatabaseValue(item)) as T
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>).map(([key, item]) => [key, sanitizeDatabaseValue(item)]),
+    ) as T
+  }
+  return value
+}
 
 function demoData(): AppData {
   const base: AppData = {
@@ -173,7 +186,7 @@ const blankParsed = (): ParsedReport => ({
 })
 
 function parseDurationInput(value: string) {
-  const match = value.trim().match(/^(\d{1,2}):([0-5]\d):([0-5]\d)$/)
+  const match = value.trim().match(/^(\d{1,3}):(\d{1,2}):(\d{1,2})$/)
   if (!match) return null
   return Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3])
 }
@@ -204,13 +217,6 @@ function ReportImportModal({ date, sessions, staff, reports, initialSessionId, o
     setFile(nextFile); setError(''); setBusy(true); setProgress(0); setProgressText('準備解析 PDF…')
     try {
       const result = await parseShopeePdf(nextFile, (message, value) => { setProgressText(message); setProgress(value) })
-      const startHourToken = result.actual_start_at?.match(/T(\d{2}):/)?.[1]
-      const parsedHours = result.actual_duration_seconds === null ? null : Math.floor(result.actual_duration_seconds / 3600)
-      const suspiciousClockMatch = startHourToken !== undefined && parsedHours !== null && parsedHours === Number(startHourToken) && parsedHours >= 8
-      if (suspiciousClockMatch) {
-        result.actual_duration_seconds = null
-        result.warnings = [...result.warnings, '辨識到的時長小時數與開播時間相同，可能誤把開始時間當成直播時長；請核對右側「直播時長」欄位。']
-      }
       setParsed(result)
       setDurationText(result.actual_duration_seconds === null ? '' : formatDuration(result.actual_duration_seconds))
       setStartText(toLocalDateTimeInput(result.actual_start_at))
@@ -294,7 +300,6 @@ function ReportDetailModal({ report, session, staff, onClose, onUpdate, canUpdat
     ['商品點擊率', report.product_click_rate == null ? '—' : `${report.product_click_rate}%`],
     ['千次觀看交易額', report.sales_per_thousand_views == null ? '—' : money(report.sales_per_thousand_views)],
     ['平均客單價', report.avg_order_value == null ? '—' : money(report.avg_order_value)],
-    ['直播蝦幣成本', money(report.live_coins_cost || 0)], ['幸運輪盤成本', money(report.lucky_wheel_cost || 0)],
   ] as const
   return <Modal title="直播報表明細" subtitle="已儲存的蝦皮直播數據與小幫手工時依據。" onClose={onClose} wide>
     <div className="report-detail-head"><div><span className="eyebrow">SHOPEE LIVE REPORT</span><h3>{session.title || '直播場次'}</h3><p>{session.session_date} ・ {session.start_time.slice(0, 5)}–{session.end_time.slice(0, 5)}</p></div><span className="report-saved-pill"><CheckCircle2 size={13} />已匯入</span></div>
@@ -305,43 +310,13 @@ function ReportDetailModal({ report, session, staff, onClose, onUpdate, canUpdat
   </Modal>
 }
 
-function PerformanceEditModal({ session, report, onClose, onSave }: { session: LiveSession; report?: LiveReport; onClose: () => void; onSave: (session: LiveSession, values: { sales_amount: number; actual_duration_seconds: number; live_coins_cost: number; lucky_wheel_cost: number; sales_adjustment_note: string }) => Promise<void> }) {
-  const [sales, setSales] = useState(String(report?.sales_amount ?? report?.reported_sales_amount ?? ''))
-  const [duration, setDuration] = useState(formatDuration(report?.actual_duration_seconds ?? 0))
-  const [coins, setCoins] = useState(String(report?.live_coins_cost ?? 0))
-  const [wheel, setWheel] = useState(String(report?.lucky_wheel_cost ?? 0))
-  const [note, setNote] = useState(report?.sales_adjustment_note || '')
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
-  const parseTime = (v: string) => { const m=v.trim().match(/^(\d{1,2}):([0-5]\d):([0-5]\d)$/); return m ? Number(m[1])*3600+Number(m[2])*60+Number(m[3]) : null }
-  const submit = async (e: FormEvent) => { e.preventDefault(); const seconds=parseTime(duration); const nums=[sales,coins,wheel].map(v=>Number(v)); if(seconds===null||seconds<=0) return setError('直播時數格式請使用 HH:MM:SS，例如 04:00:06。'); if(nums.some(v=>!Number.isFinite(v)||v<0)) return setError('業績及成本必須為大於或等於 0 的數字。'); setBusy(true); setError(''); try { await onSave(session,{sales_amount:nums[0],actual_duration_seconds:seconds,live_coins_cost:nums[1],lucky_wheel_cost:nums[2],sales_adjustment_note:note.trim()}) } catch(err) { setError(err instanceof Error?err.message:'儲存失敗') } finally { setBusy(false) } }
-  return <Modal title={report?'編輯直播場次業績':'手動補登場次業績'} subtitle={`${session.session_date}｜${session.title}。PDF 原始銷售額會保留，手動修改只更新實際認列業績。`} onClose={onClose}>
-    <form className="form-stack" onSubmit={submit}>
-      {report?.reported_sales_amount !== null && report?.reported_sales_amount !== undefined && <div className="link-summary"><div><b>PDF 原始銷售額</b><small>{money(report.reported_sales_amount)}（保留供核對）</small></div></div>}
-      <label>實際認列業績（NT$）<input type="number" min="0" step="0.01" required value={sales} onChange={e=>setSales(e.target.value)} /></label>
-      <label>實際直播時數（HH:MM:SS）<input required value={duration} onChange={e=>setDuration(e.target.value)} placeholder="04:00:06" /></label>
-      <div className="form-grid"><label>直播蝦幣成本（NT$）<input type="number" min="0" step="0.01" value={coins} onChange={e=>setCoins(e.target.value)} /></label><label>幸運輪盤成本（NT$）<input type="number" min="0" step="0.01" value={wheel} onChange={e=>setWheel(e.target.value)} /></label></div>
-      <label>業績修正備註（選填）<textarea rows={3} value={note} onChange={e=>setNote(e.target.value)} placeholder="例如：扣除取消訂單 NT$1,200" /></label>
-      {error && <div className="inline-error">{error}</div>}
-      <div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>取消</button><button className="primary-button" disabled={busy}><Save size={15}/>{busy?'儲存中…':'儲存修正'}</button></div>
-    </form>
-  </Modal>
-}
-
-function formatBytes(bytes: number) {
-  if (!bytes || bytes < 0) return '0 B'
-  const units = ['B', 'KB', 'MB', 'GB', 'TB']
-  const index = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1)
-  return `${(bytes / Math.pow(1024, index)).toFixed(index >= 2 ? 2 : 1)} ${units[index]}`
-}
-
 function App() {
   const [data, setData] = useState<AppData>(() => isSupabaseConfigured ? EMPTY_DATA : demoData())
   const [profile, setProfile] = useState<Profile | null>(null)
   const [authChecked, setAuthChecked] = useState(!isSupabaseConfigured)
   const [loginBusy, setLoginBusy] = useState(false)
   const [loginError, setLoginError] = useState('')
-  const [page, setPage] = useState<'dashboard' | 'calendar' | 'hours' | 'staff' | 'host-performance' | 'database'>('calendar')
+  const [page, setPage] = useState<'dashboard' | 'calendar' | 'hours' | 'staff'>('calendar')
   const [month, setMonth] = useState(() => { const d = new Date(); return new Date(d.getFullYear(), d.getMonth(), 1) })
   const [selectedDate, setSelectedDate] = useState(() => formatDate(new Date()))
   const [sessionModal, setSessionModal] = useState<{ open: boolean; session?: LiveSession | null; date: string }>({ open: false, date: formatDate(new Date()) })
@@ -351,12 +326,6 @@ function App() {
   const [staffFilter, setStaffFilter] = useState<'all' | StaffType>('all')
   const [staffSearch, setStaffSearch] = useState('')
   const [hoursYear, setHoursYear] = useState(new Date().getFullYear())
-  const [performanceMonth, setPerformanceMonth] = useState(() => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}` })
-  const [selectedHostId, setSelectedHostId] = useState('')
-  const [performanceEdit, setPerformanceEdit] = useState<{ session: LiveSession; report?: LiveReport } | null>(null)
-  const [dbStatus, setDbStatus] = useState<Record<string, unknown> | null>(null)
-  const [dbStatusBusy, setDbStatusBusy] = useState(false)
-  const [dbStatusError, setDbStatusError] = useState('')
   const [toast, setToast] = useState('')
   const [mobileNav, setMobileNav] = useState(false)
   const [dataLoading, setDataLoading] = useState(false)
@@ -432,23 +401,18 @@ function App() {
     }
   }, [data, demoMode])
 
-  useEffect(() => {
-    if (!selectedHostId) {
-      const firstHost = data.staff.find((person) => person.staff_type === 'host' || person.staff_type === 'both')
-      if (firstHost) setSelectedHostId(firstHost.id)
-    }
-  }, [data.staff, selectedHostId])
-
   const login = async (email: string, password: string) => {
-    if (!supabase) return
+    const client = supabase
+    if (!client) return
     setLoginBusy(true); setLoginError('')
-    const { error } = await supabase.auth.signInWithPassword({ email, password })
+    const { error } = await client.auth.signInWithPassword({ email, password })
     if (error) setLoginError(error.message)
     setLoginBusy(false)
   }
 
   const signOut = async () => {
-    if (supabase) await supabase.auth.signOut()
+    const client = supabase
+    if (client) await client.auth.signOut()
     setProfile(null); setData(EMPTY_DATA)
   }
 
@@ -494,25 +458,18 @@ function App() {
   }
 
   const saveReport = async (session: LiveSession, file: File, parsed: ParsedReport) => {
-    const existingReport = getReport(session.id, data.reports)
-    const id = existingReport?.id || `report-${session.id}`
-    const parsedSales = parsed.sales_amount || 0
-    const hasManualSalesOverride = Boolean(existingReport && existingReport.reported_sales_amount !== null && existingReport.reported_sales_amount !== undefined && Number(existingReport.sales_amount) !== Number(existingReport.reported_sales_amount))
+    const id = getReport(session.id, data.reports)?.id || `report-${session.id}`
     const report: LiveReport = {
-      id, session_id: session.id, file_name: file.name, report_date: parsed.report_date || session.session_date,
+      id, session_id: session.id, file_name: sanitizeDatabaseValue(file.name), report_date: parsed.report_date || session.session_date,
       actual_start_at: parsed.actual_start_at, actual_duration_seconds: parsed.actual_duration_seconds || 0,
-      sales_amount: hasManualSalesOverride ? existingReport!.sales_amount : parsedSales,
-      reported_sales_amount: parsedSales,
-      live_coins_cost: existingReport?.live_coins_cost || 0,
-      lucky_wheel_cost: existingReport?.lucky_wheel_cost || 0,
-      sales_adjustment_note: existingReport?.sales_adjustment_note || '', viewers: parsed.viewers, watch_count: parsed.watch_count,
+      sales_amount: parsed.sales_amount || 0, viewers: parsed.viewers, watch_count: parsed.watch_count,
       avg_watch_seconds: parsed.avg_watch_seconds, orders_count: parsed.orders_count, buyers_count: parsed.buyers_count,
       items_sold: parsed.items_sold, comments_count: parsed.comments_count, cart_add_count: parsed.cart_add_count,
       shares_count: parsed.shares_count, likes_count: parsed.likes_count, peak_concurrent_viewers: parsed.peak_concurrent_viewers,
       unique_viewers: parsed.unique_viewers, order_conversion_rate: parsed.order_conversion_rate,
       product_click_rate: parsed.product_click_rate, sales_per_thousand_views: parsed.sales_per_thousand_views,
-      avg_order_value: parsed.avg_order_value, raw_text: parsed.raw_text,
-      parsed_json: { ...parsed, raw_text: undefined },
+      avg_order_value: parsed.avg_order_value, raw_text: sanitizeDatabaseValue(parsed.raw_text || ''),
+      parsed_json: sanitizeDatabaseValue({ ...parsed, raw_text: undefined }),
     }
     if (demoMode) {
       setData((old) => ({
@@ -524,68 +481,17 @@ function App() {
       const storagePath = `${session.id}/report.pdf`
       const { error: uploadError } = await supabase!.storage.from('livestream-reports').upload(storagePath, file, { upsert: true, contentType: 'application/pdf' })
       if (uploadError) throw new Error(`PDF 儲存失敗：${uploadError.message}。請確認已建立 livestream-reports 私有 Storage bucket。`)
-      const payload = { ...report, id: undefined, storage_path: storagePath }
+      const payload = sanitizeDatabaseValue({ ...report, id: undefined, storage_path: storagePath })
       const { error } = await supabase!.from('livestream_reports').upsert(payload, { onConflict: 'session_id' })
-      if (error) throw error
-      await supabase!.from('livestream_sessions').update({ status: 'completed' }).eq('id', session.id)
+      if (error) {
+        throw new Error(`PDF 已上傳至 Storage，但報表資料寫入資料庫失敗（${error.code || 'DB_ERROR'}）：${error.message}${error.details ? `；${error.details}` : ''}`)
+      }
+      const { error: sessionError } = await supabase!.from('livestream_sessions').update({ status: 'completed' }).eq('id', session.id)
+      if (sessionError) throw new Error(`報表已儲存，但更新場次狀態失敗：${sessionError.message}`)
       await loadRemoteData()
     }
     setReportModal({ open: false, date: session.session_date })
     notify('報表已儲存；小幫手實際協助時數已更新')
-  }
-
-  const savePerformance = async (session: LiveSession, values: { sales_amount: number; actual_duration_seconds: number; live_coins_cost: number; lucky_wheel_cost: number; sales_adjustment_note: string }) => {
-    const existing = getReport(session.id, data.reports)
-    const payload = {
-      session_id: session.id,
-      file_name: existing?.file_name || '手動業績紀錄',
-      report_date: existing?.report_date || session.session_date,
-      actual_start_at: existing?.actual_start_at || null,
-      actual_duration_seconds: values.actual_duration_seconds,
-      sales_amount: values.sales_amount,
-      reported_sales_amount: existing ? (existing.reported_sales_amount ?? existing.sales_amount) : null,
-      live_coins_cost: values.live_coins_cost,
-      lucky_wheel_cost: values.lucky_wheel_cost,
-      sales_adjustment_note: values.sales_adjustment_note,
-      viewers: existing?.viewers ?? null, watch_count: existing?.watch_count ?? null,
-      avg_watch_seconds: existing?.avg_watch_seconds ?? null, orders_count: existing?.orders_count ?? null,
-      buyers_count: existing?.buyers_count ?? null, items_sold: existing?.items_sold ?? null,
-      comments_count: existing?.comments_count ?? null, cart_add_count: existing?.cart_add_count ?? null,
-      shares_count: existing?.shares_count ?? null, likes_count: existing?.likes_count ?? null,
-      peak_concurrent_viewers: existing?.peak_concurrent_viewers ?? null, unique_viewers: existing?.unique_viewers ?? null,
-      order_conversion_rate: existing?.order_conversion_rate ?? null, product_click_rate: existing?.product_click_rate ?? null,
-      sales_per_thousand_views: existing?.sales_per_thousand_views ?? null, avg_order_value: existing?.avg_order_value ?? null,
-      raw_text: existing?.raw_text ?? '此筆資料由直播主業績總覽手動建立／修正。',
-      parsed_json: existing?.parsed_json ?? { source: 'manual-performance-entry' },
-    }
-    if (demoMode) {
-      const next: LiveReport = { ...payload, id: existing?.id || `manual-report-${session.id}` }
-      setData((old) => ({ ...old, reports: [...old.reports.filter((r) => r.session_id !== session.id), next] }))
-    } else {
-      const client = supabase
-      if (!client) throw new Error('Supabase 尚未連線。')
-      const { error } = await client.from('livestream_reports').upsert(payload, { onConflict: 'session_id' })
-      if (error) throw error
-      await loadRemoteData()
-    }
-    setPerformanceEdit(null)
-    notify('直播主場次業績與成本已更新')
-  }
-
-  const loadDatabaseStatus = async () => {
-    setDbStatusBusy(true); setDbStatusError('')
-    try {
-      if (demoMode) {
-        setDbStatus({ database_size_bytes: null, storage_size_bytes: null, storage_file_count: 0, staff_count: data.staff.length, session_count: data.sessions.length, report_count: data.reports.length, profile_count: 0, checked_at: new Date().toISOString(), demo_mode: true })
-      } else {
-        const client = supabase
-        if (!client) throw new Error('Supabase 尚未連線。')
-        const { data: result, error } = await client.rpc('kg_live_system_status')
-        if (error) throw error
-        setDbStatus(result as Record<string, unknown>)
-      }
-    } catch (err) { setDbStatusError(err instanceof Error ? err.message : '無法取得資料庫狀態，請先執行資料庫升級 SQL。') }
-    finally { setDbStatusBusy(false) }
   }
 
   const sessionsForDay = useCallback((date: string) => data.sessions.filter((s) => s.session_date === date && s.status !== 'cancelled').sort((a, b) => a.start_time.localeCompare(b.start_time)), [data.sessions])
@@ -608,8 +514,6 @@ function App() {
   }, [data.staff, data.sessions, data.reports, hoursYear])
   const totalHelperSeconds = helperStats.reduce((sum, item) => sum + item.actualSeconds, 0)
   const totalReportCount = helperStats.reduce((sum, item) => sum + item.reportCount, 0)
-
-  useEffect(() => { if (page === 'database') void loadDatabaseStatus() }, [page])
 
   const calendarCells = useMemo(() => {
     const first = new Date(month.getFullYear(), month.getMonth(), 1)
@@ -643,8 +547,6 @@ function App() {
     { id: 'dashboard', label: '營運總覽', icon: LayoutDashboard },
     { id: 'hours', label: '小幫手工時', icon: Clock3 },
     { id: 'staff', label: '人員管理', icon: Users },
-    { id: 'host-performance', label: '直播主業績總覽', icon: TrendingUp },
-    { id: 'database', label: '資料庫狀態', icon: Database },
   ] as const
 
   if (!authChecked && !demoMode) return <div className="loading-screen"><div className="loading-mark">KG</div><span>正在連線資料庫…</span></div>
@@ -657,7 +559,7 @@ function App() {
         <div className="sidebar-brand"><div className="brand-icon">KG</div><div><b>KG LIVE</b><small>管理控制中心</small></div><button className="mobile-close" onClick={() => setMobileNav(false)}><X size={18} /></button></div>
         <div className="workspace-chip"><span className="workspace-dot" />卡雅仕 KG <ChevronDown size={14} /></div>
         <div className="nav-caption">工作區</div>
-        <nav className="main-nav">{navItems.filter((item) => item.id !== 'database' || role === 'admin').map((item) => { const I = item.icon; return <button key={item.id} className={page === item.id ? 'active' : ''} onClick={() => { setPage(item.id); setMobileNav(false) }}><I size={18} /><span>{item.label}</span>{item.id === 'calendar' && <span className="nav-count">{currentMonthSessions.length}</span>}</button> })}</nav>
+        <nav className="main-nav">{navItems.map((item) => { const I = item.icon; return <button key={item.id} className={page === item.id ? 'active' : ''} onClick={() => { setPage(item.id); setMobileNav(false) }}><I size={18} /><span>{item.label}</span>{item.id === 'calendar' && <span className="nav-count">{currentMonthSessions.length}</span>}</button> })}</nav>
         <div className="sidebar-bottom"><div className="sidebar-tip"><Sparkles size={16} /><b>排班小提醒</b><p>上傳每一場直播報表後，實際時數才會納入小幫手工時統計。</p></div><div className="profile-mini"><div className="profile-avatar">{demoMode ? 'D' : (profile?.email?.[0] || 'U').toUpperCase()}</div><div className="profile-mini-copy"><b>{demoMode ? '示範預覽模式' : profile?.email}</b><small>{demoMode ? '本機資料' : role === 'admin' ? '系統管理員' : role === 'editor' ? '排班編輯者' : '唯讀人員'}</small></div>{!demoMode && <IconButton title="登出" onClick={signOut}><LogOut size={16} /></IconButton>}</div></div>
       </aside>
       {mobileNav && <div className="mobile-shade" onClick={() => setMobileNav(false)} />}
@@ -709,50 +611,6 @@ function App() {
             <section className="content-card calculation-note"><div className="note-icon"><CircleHelp size={19} /></div><div><b>工時計算方式</b><p>每場直播只會關聯一位小幫手。系統以報表中的「觀看時長／直播時長」作為該場實際協助時數，累計至該場次排定的小幫手名下。重新上傳同一場次的 PDF 會更新原紀錄，不會重複加總。若 PDF 未能辨識時長，請在上傳確認畫面手動補正。</p></div></section>
           </>}
 
-          {page === 'host-performance' && <>
-            <div className="page-heading"><div><span className="eyebrow">HOST PERFORMANCE</span><h1>直播主業績總覽</h1><p>依直播主及月份彙整每場直播實際業績、直播時數與蝦幣／幸運輪盤成本；可手動修正取消訂單後的認列業績。</p></div><label className="performance-month-label">統計月份<input type="month" value={performanceMonth} onChange={(e) => setPerformanceMonth(e.target.value)} /></label></div>
-            <div className="host-tabs">{data.staff.filter((p) => p.staff_type === 'host' || p.staff_type === 'both').map((host) => <button key={host.id} className={selectedHostId === host.id ? 'active' : ''} onClick={() => setSelectedHostId(host.id)}><span style={{ background: host.color }}>{host.full_name.slice(0,1)}</span>{host.full_name}</button>)}</div>
-            {(() => {
-              const hosts = data.staff.filter((p) => p.staff_type === 'host' || p.staff_type === 'both')
-              const hostId = hosts.some((h) => h.id === selectedHostId) ? selectedHostId : hosts[0]?.id || ''
-              const host = hosts.find((h) => h.id === hostId)
-              const rows = data.sessions.filter((session) => session.host_id === hostId && session.session_date.startsWith(performanceMonth) && session.status !== 'cancelled').sort((a,b) => (a.session_date+a.start_time).localeCompare(b.session_date+b.start_time))
-              const reportRows = rows.map((session) => ({ session, report: getReport(session.id, data.reports) }))
-              const totalSales = reportRows.reduce((sum, row) => sum + (row.report?.sales_amount || 0), 0)
-              const totalSeconds = reportRows.reduce((sum, row) => sum + (row.report?.actual_duration_seconds || 0), 0)
-              const totalCoins = reportRows.reduce((sum, row) => sum + (row.report?.live_coins_cost || 0), 0)
-              const totalWheel = reportRows.reduce((sum, row) => sum + (row.report?.lucky_wheel_cost || 0), 0)
-              const totalCosts = totalCoins + totalWheel
-              return <>
-                {!host && <div className="empty-state"><Users size={28}/><b>尚未建立直播主</b><p>請先到人員管理新增直播主。</p></div>}
-                {host && <>
-                  <div className="host-total-heading"><div><span className="eyebrow">{host.full_name} · MONTHLY TOTAL</span><h2>{host.full_name}｜{performanceMonth.replace('-', ' 年 ')} 月</h2></div><span className="host-session-count">{rows.length} 場排班</span></div>
-                  <div className="metrics-grid host-metrics"><MetricCard label="Total 實際認列業績" value={money(totalSales)} note="可手動修正取消訂單後金額" icon={<Wallet size={18}/>} accent="violet"/><MetricCard label="Total 實際直播時數" value={`${(totalSeconds/3600).toFixed(2)} 小時`} note="以各場報表實際時長累計" icon={<Clock3 size={18}/>} accent="green"/><MetricCard label="直播蝦幣成本" value={money(totalCoins)} note="人工登錄蝦皮直播廣告成本" icon={<Coins size={18}/>} accent="orange"/><MetricCard label="幸運輪盤成本" value={money(totalWheel)} note="人工登錄活動成本" icon={<CircleDollarSign size={18}/>} accent="blue"/></div>
-                  <div className="host-net-strip"><div><span>廣告相關總成本</span><b>{money(totalCosts)}</b></div><div><span>扣除蝦幣及幸運輪盤後</span><b>{money(totalSales-totalCosts)}</b></div><small>此處僅扣除本頁登錄的兩項成本，未包含平台費、商品成本及其他營運費用。</small></div>
-                  <section className="content-card host-performance-card"><div className="content-card-heading"><div><h3>每場直播業績明細</h3><p>點選編輯可調整實際業績、直播時數及兩項成本；未上傳 PDF 的場次亦可手動建立紀錄。</p></div><span className="table-year-chip">{reportRows.filter(r=>r.report).length} / {rows.length} 場有數據</span></div>
-                    <div className="table-scroll"><table className="data-table performance-table"><thead><tr><th>日期／場次</th><th>小幫手</th><th>PDF 原始銷售額</th><th>實際認列業績</th><th>實際直播時數</th><th>直播蝦幣</th><th>幸運輪盤</th><th>成本合計</th><th>操作</th></tr></thead><tbody>
-                    {reportRows.map(({session,report}) => <tr key={session.id}><td><b>{session.session_date}</b><small className="table-subline">{session.start_time.slice(0,5)}–{session.end_time.slice(0,5)} · {session.title}</small></td><td>{getStaffName(session.assistant_id,data.staff)}</td><td>{report?.reported_sales_amount !== null && report?.reported_sales_amount !== undefined ? money(report.reported_sales_amount) : '—'}</td><td><b className="actual-hours">{report ? money(report.sales_amount) : '尚未登錄'}</b></td><td>{report ? formatDuration(report.actual_duration_seconds) : '—'}</td><td>{money(report?.live_coins_cost || 0)}</td><td>{money(report?.lucky_wheel_cost || 0)}</td><td>{money((report?.live_coins_cost || 0)+(report?.lucky_wheel_cost || 0))}</td><td><button className="secondary-button small" disabled={!canEdit} onClick={() => setPerformanceEdit({session,report})}><Pencil size={13}/>{report ? '編輯' : '補登'}</button></td></tr>)}
-                    {rows.length===0 && <tr><td colSpan={9}><div className="empty-state compact">此直播主本月尚無直播場次。</div></td></tr>}
-                    </tbody><tfoot><tr><th>Total</th><th>—</th><th>{money(reportRows.reduce((sum,r)=>sum+(r.report?.reported_sales_amount ?? 0),0))}</th><th>{money(totalSales)}</th><th>{formatDuration(totalSeconds)}</th><th>{money(totalCoins)}</th><th>{money(totalWheel)}</th><th>{money(totalCosts)}</th><th /></tr></tfoot></table></div>
-                  </section>
-                  {!canEdit && <div className="permission-note"><ShieldCheck size={15}/>目前帳號只有檢視權限，無法修改業績及成本。</div>}
-                </>}
-              </>
-            })()}
-          </>}
-
-          {page === 'database' && <>
-            <div className="page-heading"><div><span className="eyebrow">DATABASE HEALTH</span><h1>資料庫用量與狀態</h1><p>檢視 Supabase 資料庫大小、PDF 儲存用量及 KG LIVE 主要資料筆數。</p></div><button className="secondary-button" onClick={loadDatabaseStatus} disabled={dbStatusBusy}><RefreshCw size={15} className={dbStatusBusy?'spin':''}/>重新檢查</button></div>
-            {dbStatusError && <div className="warning-banner"><AlertTriangle size={16}/><span>{dbStatusError} 請先在 Supabase SQL Editor 執行本次更新包內的 migration 檔。</span></div>}
-            {dbStatusBusy && <div className="content-card empty-state"><RefreshCw className="spin"/><b>正在讀取資料庫狀態…</b></div>}
-            {dbStatus && !dbStatusBusy && <>
-              <div className="metrics-grid host-metrics"><MetricCard label="PostgreSQL 資料庫用量" value={formatBytes(Number(dbStatus.database_size_bytes)||0)} note="整個 Supabase database 大小" icon={<Database size={18}/>} accent="violet"/><MetricCard label="PDF Storage 用量" value={formatBytes(Number(dbStatus.storage_size_bytes)||0)} note={`${Number(dbStatus.storage_file_count)||0} 個檔案`} icon={<HardDrive size={18}/>} accent="green"/><MetricCard label="直播場次" value={number(Number(dbStatus.session_count)||0)} note="livestream_sessions" icon={<CalendarDays size={18}/>} accent="blue"/><MetricCard label="直播報表" value={number(Number(dbStatus.report_count)||0)} note="livestream_reports" icon={<FileText size={18}/>} accent="orange"/></div>
-              <section className="content-card database-detail-card"><div className="content-card-heading"><div><h3>資料庫資源明細</h3><p>以下為本次檢查時間取得的統計快照。</p></div><span className="connected-chip">{dbStatus.demo_mode?'示範資料':'Supabase 已連線'}</span></div><div className="database-stat-grid"><div><span>人員資料</span><b>{number(Number(dbStatus.staff_count)||0)} 筆</b></div><div><span>使用者帳號</span><b>{number(Number(dbStatus.profile_count)||0)} 個</b></div><div><span>PDF 檔案</span><b>{number(Number(dbStatus.storage_file_count)||0)} 個</b></div><div><span>Storage 用量</span><b>{formatBytes(Number(dbStatus.storage_size_bytes)||0)}</b></div><div><span>最後檢查時間</span><b>{dbStatus.checked_at ? new Date(String(dbStatus.checked_at)).toLocaleString('zh-TW') : '—'}</b></div><div><span>系統模式</span><b>{dbStatus.demo_mode?'本機示範':'正式雲端資料庫'}</b></div></div></section>
-            </>}
-            {!dbStatus && !dbStatusBusy && !dbStatusError && <div className="content-card empty-state"><Database size={30}/><b>尚未取得資料庫狀態</b><p>點選重新檢查取得最新統計。</p></div>}
-            <section className="content-card calculation-note"><div className="note-icon"><CircleHelp size={19}/></div><div><b>用量說明</b><p>資料庫大小為 PostgreSQL database 實際大小；Storage 用量依 livestream-reports bucket 物件大小加總。此頁是用量監測，不會顯示 Supabase 帳單或整個 Organization 的其他 Project 用量。</p></div></section>
-          </>}
-
           {page === 'staff' && <>
             <div className="page-heading"><div><span className="eyebrow">TEAM DIRECTORY</span><h1>人員管理</h1><p>集中維護直播主與小幫手名單，停用人員不影響歷史排班及工時記錄。</p></div><button className="primary-button" onClick={() => setStaffModal({ open: true })} disabled={!canManageStaff}><Plus size={17} />新增人員</button></div>
             <div className="staff-toolbar"><div className="search-field"><Search size={16} /><input value={staffSearch} onChange={(e) => setStaffSearch(e.target.value)} placeholder="搜尋人員姓名…" /></div><div className="filter-tabs"><button className={staffFilter === 'all' ? 'active' : ''} onClick={() => setStaffFilter('all')}><Filter size={14} />全部</button><button className={staffFilter === 'host' ? 'active' : ''} onClick={() => setStaffFilter('host')}>直播主</button><button className={staffFilter === 'assistant' ? 'active' : ''} onClick={() => setStaffFilter('assistant')}>小幫手</button></div></div>
@@ -765,12 +623,11 @@ function App() {
             {!canManageStaff && <div className="permission-note"><ShieldCheck size={15} />目前帳號沒有修改人員名單的權限，請聯絡系統管理員。</div>}
           </>}
         </div>
-        <footer className="app-footer"><span>KG LIVE · 直播排班管理系統</span><span>{demoMode ? 'Local Demo' : 'Supabase Connected'} · v2.0.0</span></footer>
+        <footer className="app-footer"><span>KG LIVE · 直播排班管理系統</span><span>{demoMode ? 'Local Demo' : 'Supabase Connected'} · v1.0.0</span></footer>
       </main>
       {sessionModal.open && <SessionModal session={sessionModal.session} date={sessionModal.date} staff={data.staff} sessions={data.sessions} onClose={() => setSessionModal({ open: false, date: selectedDate })} onSave={saveSession} onDelete={deleteSession} canDelete={role === 'admin' || demoMode} />}
       {staffModal.open && <StaffModal staff={staffModal.staff} onClose={() => setStaffModal({ open: false })} onSave={saveStaff} />}
       {reportModal.open && <ReportImportModal date={reportModal.date} sessions={data.sessions} staff={data.staff} reports={data.reports} initialSessionId={reportModal.sessionId} onClose={() => setReportModal({ open: false, date: selectedDate })} onSave={saveReport} />}
-      {performanceEdit && <PerformanceEditModal session={performanceEdit.session} report={performanceEdit.report} onClose={() => setPerformanceEdit(null)} onSave={savePerformance} />}
       {detailModal && <ReportDetailModal report={detailModal.report} session={detailModal.session} staff={data.staff} canUpdate={canEdit} onClose={() => setDetailModal(null)} onUpdate={() => { setReportModal({ open: true, date: detailModal.session.session_date, sessionId: detailModal.session.id }); setDetailModal(null) }} />}
       {toast && <div className="toast"><CheckCircle2 size={17} />{toast}</div>}
       {dataLoading && <div className="sync-indicator"><RefreshCw size={13} className="spin" />同步中</div>}

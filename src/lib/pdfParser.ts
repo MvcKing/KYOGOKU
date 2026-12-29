@@ -5,6 +5,11 @@ import type { ParsedReport } from './types'
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl
 
+// PostgreSQL text 欄位不接受 NUL 字元（\u0000）；部分 PDF 字型文字層會帶入此字元。
+function sanitizePdfText(value: string): string {
+  return value.replace(/\u0000/g, '')
+}
+
 const numericPattern = /-?\d[\d,]*(?:\.\d+)?/g
 const percentPattern = /-?\d+(?:\.\d+)?\s*%/g
 
@@ -70,13 +75,12 @@ function rowToken(text: string, anchorLabels: string[], columnIndex: number, min
 }
 
 function extractFields(rawText: string, parseSource: 'text' | 'ocr'): ParsedReport {
+  rawText = sanitizePdfText(rawText)
   const text = rawText.replace(/\u00a0/g, ' ').replace(/\r/g, '\n').replace(/[\t ]+/g, ' ')
   const kpiText = text.split(/銷售趨勢|流量趨勢/)[0] || text
   const sales = afterLabel(kpiText, ['銷售額', '銷售額($)', '銷售額（$）', '銷售總額'], numericPattern)
-  // Avoid matching「直播時間」inside「直播開始時間」; that value is a clock, not duration.
-  const durationMatch = text.match(/(?:^|[^開始])直播時長\s*[:：]?\s*([\dOIl|]{1,3}\s*[:：]\s*[\dOIl|]{1,2}\s*[:：]\s*[\dOIl|]{1,2})/i)
-  const durationFallback = text.match(/(?:觀看時長|開播時長)\s*[:：]?\s*([\dOIl|]{1,3}\s*[:：]\s*[\dOIl|]{1,2}\s*[:：]\s*[\dOIl|]{1,2})/i)
-  const actualDuration = durationMatch?.[1] || durationFallback?.[1] || null
+  const durationMatch = text.match(/(?:直播時長|直播時間|觀看時長|開播時長)\s*[:：]?\s*([\dOIl|]{1,3}\s*[:：]\s*[\dOIl|]{1,2}\s*[:：]\s*[\dOIl|]{1,2})/i)
+  const actualDuration = durationMatch?.[1] || afterLabel(text, ['直播時長', '直播時間', '觀看時長', '開播時長'], /\d{1,3}:\d{2}:\d{2}/g)
   const avgWatch = afterLabel(kpiText, ['平均觀看時長', '平均觀看時間'], /\d{1,2}:\d{2}(?::\d{2})?/g)
   const { reportDate, actualStartAt } = parseDateTime(text)
   const metric = (labels: string[]) => toNumber(afterLabel(kpiText, labels, numericPattern))
@@ -143,10 +147,12 @@ function firstMoneyValue(text: string): number | null {
 
 function firstDurationValue(text: string): number | null {
   const matches = [...text.matchAll(/([0-9OIl|]{1,3})\s*[:：]\s*([0-9OIl|]{1,2})\s*[:：]\s*([0-9OIl|]{1,2})/g)]
-  const valid = matches.map((match) => parseDuration(`${match[1]}:${match[2]}:${match[3]}`))
-    .filter((value): value is number => value !== null && value > 0 && value <= 24 * 3600)
-  // Shopee's right panel places the start clock above live duration; use the last valid clock.
-  return valid.at(-1) ?? null
+  for (const match of matches) {
+    const parsed = parseDuration(`${match[1]}:${match[2]}:${match[3]}`)
+    // Shopee live reports are not expected to exceed 72 hours per session.
+    if (parsed !== null && parsed > 0 && parsed <= 72 * 3600) return parsed
+  }
+  return null
 }
 
 export async function parseShopeePdf(
@@ -163,7 +169,7 @@ export async function parseShopeePdf(
     textParts.push(content.items.map((item: any) => ('str' in item ? item.str : '')).join(' '))
   }
 
-  const textLayer = textParts.join('\n')
+  const textLayer = sanitizePdfText(textParts.join('\n'))
   let parsed = extractFields(textLayer, 'text')
   const needsOcr = parsed.sales_amount === null || parsed.actual_duration_seconds === null || parsed.actual_start_at === null
     || parsed.viewers === null || parsed.watch_count === null
@@ -221,7 +227,7 @@ export async function parseShopeePdf(
         canvas.width = 0; canvas.height = 0
       }
 
-      const ocrText = ocrParts.join('\n')
+      const ocrText = sanitizePdfText(ocrParts.join('\n'))
       const ocrParsed = extractFields(ocrText, 'ocr')
       parsed = {
         ...parsed,
@@ -230,7 +236,7 @@ export async function parseShopeePdf(
         )),
         sales_amount: salesFromCrop ?? ocrParsed.sales_amount ?? parsed.sales_amount,
         actual_duration_seconds: durationFromCrop ?? ocrParsed.actual_duration_seconds ?? parsed.actual_duration_seconds,
-        raw_text: `${ocrText}\n\n--- PDF text layer ---\n${textLayer}`,
+        raw_text: sanitizePdfText(`${ocrText}\n\n--- PDF text layer ---\n${textLayer}`),
         parse_source: 'ocr',
       } as ParsedReport
       parsed.warnings = []
